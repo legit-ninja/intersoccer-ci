@@ -35,18 +35,26 @@ on:
         type: string
         default: ""
       publish_url:
-        description: "Underdog Unlimited publish base URL"
+        description: "DEPRECATED and ignored. Pass the publish base URL as secret UU_PUBLISH_URL instead. Kept only so older callers do not fail on an unknown input."
         required: false
         type: string
-        default: "https://plugins.underdogunlimited.com"
+        default: ""
       include_vendor:
         description: "If true, keep committed vendor/ in the publish ZIP. Default false excludes vendor/ (same as today). Use for plugins that commit vendor/ and must ship it (e.g. reports-rosters). Does not run composer install."
         required: false
         type: boolean
         default: false
+      package_type:
+        description: "Package kind: plugin or theme (default plugin)"
+        required: false
+        type: string
+        default: "plugin"
     secrets:
       UU_PUBLISH_TOKEN:
         description: "Publish token (udpub_…)"
+        required: true
+      UU_PUBLISH_URL:
+        description: "Underdog Unlimited publish base URL (https only). Pass from the caller as a secret, not a variable, so it is masked in logs. An environment secret of the same name on target_environment takes precedence."
         required: true
 
 permissions:
@@ -59,13 +67,16 @@ jobs:
     environment: ${{ inputs.target_environment }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Validate inputs
         env:
           SLUG: ${{ inputs.plugin_slug }}
           BOOTSTRAP: ${{ inputs.bootstrap_php }}
           VERSION: ${{ inputs.version }}
+          PACKAGE_TYPE: ${{ inputs.package_type }}
         run: |
           if [[ -z "$SLUG" ]]; then
             echo "::error::plugin_slug input is required"
@@ -83,22 +94,48 @@ jobs:
             echo "::error::version input is required"
             exit 1
           fi
+          PKG_TYPE="$(echo "${PACKAGE_TYPE:-plugin}" | tr '[:upper:]' '[:lower:]' | xargs)"
+          if [[ "$PKG_TYPE" != "plugin" && "$PKG_TYPE" != "theme" ]]; then
+            echo "::error::package_type must be plugin or theme (got: ${PACKAGE_TYPE})"
+            exit 1
+          fi
           # Strip leading v if caller passed one
           VERSION="${VERSION#v}"
           # Validate version format: semver with optional fourth segment and prerelease
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?([-+][A-Za-z0-9.-]+)?$ ]]; then
-            echo "::error::Version must look like 1.2.3, 1.2.3.1, or 1.2.3-rc1 (got: $VERSION)"
+            echo "::error::Version must look like X.Y.Z or X.Y.Z-prerelease (got: $VERSION)"
+            exit 1
+          fi
+          read_header_version() {
+            local file="$1"
+            grep -iE '^[ \t*]*Version:' "$file" | head -n1 | sed -E 's/^[ \t*]*Version:[ \t]*//; s/[ \t]*$//'
+          }
+          if [[ "$PKG_TYPE" == "theme" ]]; then
+            if [[ ! -f style.css ]]; then
+              echo "::error::style.css not found at repo root (required for theme package_type)"
+              exit 1
+            fi
+            HEADER_VER="$(read_header_version style.css)"
+          else
+            HEADER_VER="$(read_header_version "$BOOTSTRAP")"
+          fi
+          if [[ -z "$HEADER_VER" ]]; then
+            echo "::error::Could not read Version header from package metadata"
+            exit 1
+          fi
+          if [[ "$HEADER_VER" != "$VERSION" ]]; then
+            echo "::error::Version header (${HEADER_VER}) does not match publish version (${VERSION})"
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Validated: slug=$SLUG, bootstrap=$BOOTSTRAP, version=$VERSION"
+          echo "Validated: slug=$SLUG, bootstrap=$BOOTSTRAP, version=$VERSION, package_type=$PKG_TYPE"
         id: validate
 
       - name: Check version is three-part
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          # UU rejects four-part versions like 2.10.15.1, so fail here before the ZIP build.
+          # UU rejects four-segment versions, so fail here before the ZIP build.
           VERSION="${VERSION#v}"
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::UU only accepts three-part versions (X.Y.Z or X.Y.Z-prerelease)"
@@ -144,6 +181,12 @@ jobs:
             --exclude='.git'
             --exclude='.github'
             --exclude='.gitignore'
+            --exclude='.env*'
+            --exclude='.vscode'
+            --exclude='.idea'
+            --exclude='auth.json'
+            --exclude='*.map'
+            --exclude='*.sql'
             --exclude='dist'
             --exclude='node_modules'
             --exclude='tests'
@@ -214,6 +257,19 @@ jobs:
           # Generic: works from the repo's own file list, no plugin paths.
           if [[ -z "${ZIP:-}" || ! -f "${ZIP}" ]]; then
             echo "::error::Built ZIP not found (ZIP=${ZIP:-unset})"
+            exit 1
+          fi
+
+          FORBIDDEN=0
+          while IFS= read -r entry; do
+            base="${entry##*/}"
+            if [[ "$base" == .env* ]] || [[ "$entry" == */.git/* ]] || [[ "$entry" == */.git ]] || [[ "$base" == *.sql ]] || [[ "$base" == *.map ]] || [[ "$entry" == */.vscode/* ]] || [[ "$entry" == */.vscode ]] || [[ "$entry" == */.idea/* ]] || [[ "$entry" == */.idea ]] || [[ "$base" == auth.json ]]; then
+              echo "::error::Forbidden path in ZIP: ${entry}"
+              FORBIDDEN=1
+            fi
+          done < <(unzip -Z1 "$ZIP")
+          if [[ "$FORBIDDEN" -ne 0 ]]; then
+            echo "ZIP contains forbidden paths; not publishing."
             exit 1
           fi
 
@@ -305,7 +361,8 @@ jobs:
           UU_PUBLISH_TOKEN: ${{ secrets.UU_PUBLISH_TOKEN }}
           SLUG: ${{ inputs.plugin_slug }}
           VERSION: ${{ inputs.version }}
-          PUBLISH_URL: ${{ inputs.publish_url }}
+          PUBLISH_URL: ${{ secrets.UU_PUBLISH_URL }}
+          LEGACY_PUBLISH_URL_INPUT: ${{ inputs.publish_url != '' }}
           CHANGELOG: ${{ inputs.changelog }}
           CHANNEL_INPUT: ${{ inputs.channel }}
         run: |
@@ -316,8 +373,31 @@ jobs:
             exit 1
           fi
 
-          PUBLISH_BASE="${PUBLISH_URL:-https://plugins.underdogunlimited.com}"
-          PUBLISH_BASE="${PUBLISH_BASE%/}"
+          # Never trace this step: the URL and token must not reach the log.
+          set +x
+
+          if [[ "$LEGACY_PUBLISH_URL_INPUT" == "true" ]]; then
+            echo "::warning::The publish_url input is deprecated and ignored; pass secret UU_PUBLISH_URL instead."
+          fi
+
+          if [[ -z "${PUBLISH_URL// }" ]]; then
+            echo "::error::Missing secret UU_PUBLISH_URL (pass it from the caller under secrets:, or set it as a repository or environment secret)"
+            exit 1
+          fi
+          PUBLISH_BASE="${PUBLISH_URL%/}"
+          # Belt and braces: secrets are masked already, but also mask the
+          # trimmed base and its host part in case either appears in curl errors.
+          PUBLISH_HOST="${PUBLISH_BASE#*://}"
+          PUBLISH_HOST="${PUBLISH_HOST%%/*}"
+          echo "::add-mask::${PUBLISH_URL}"
+          echo "::add-mask::${PUBLISH_BASE}"
+          if [[ -n "$PUBLISH_HOST" ]]; then
+            echo "::add-mask::${PUBLISH_HOST}"
+          fi
+          if [[ ! "$PUBLISH_BASE" =~ ^https:// ]]; then
+            echo "::error::UU_PUBLISH_URL must start with https://"
+            exit 1
+          fi
 
           # Determine channel: use input if valid, otherwise infer from version
           infer_channel() {
@@ -348,4 +428,4 @@ jobs:
             -F "changelog=</tmp/changelog.txt" \
             -F "file=@${ZIP};type=application/zip"
 
-          echo "Published ${SLUG}@${VERSION} (channel=${CHANNEL}) to ${PUBLISH_BASE}"
+          echo "Published ${SLUG}@${VERSION} (channel=${CHANNEL})"
